@@ -66,6 +66,16 @@ impl UnixInternalEventSource {
     }
 }
 
+impl UnixInternalEventSource {
+    /// Bytes readable from the terminal without blocking.
+    fn tty_available(&self) -> io::Result<u64> {
+        // SAFETY: tty_fd owns or borrows this valid descriptor for at least as
+        // long as this temporary borrow.
+        let fd = unsafe { rustix::fd::BorrowedFd::borrow_raw(self.tty_fd.raw_fd()) };
+        Ok(rustix::io::ioctl_fionread(fd)?)
+    }
+}
+
 impl EventSource for UnixInternalEventSource {
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>> {
         if let Some(event) = self.parser.next() {
@@ -77,6 +87,13 @@ impl EventSource for UnixInternalEventSource {
         loop {
             // Readiness is edge-triggered. Returning an input, resize or wake
             // event must not discard the other tokens delivered by the same poll.
+            // An edge can also be missed: macOS reports no readiness for input
+            // already queued when the terminal leaves canonical mode, such as a
+            // partial line typed while another program owned it. Read queued
+            // input before waiting for the next edge.
+            if self.pending_tokens.is_empty() && self.tty_available()? > 0 {
+                self.pending_tokens.push_back(TTY_TOKEN);
+            }
             if self.pending_tokens.is_empty() {
                 if let Err(error) = self.poll.poll(&mut self.events, timeout.leftover()) {
                     if error.kind() == io::ErrorKind::Interrupted {
@@ -98,11 +115,7 @@ impl EventSource for UnixInternalEventSource {
                             // The terminal descriptor can be blocking. Check available
                             // bytes before draining a retained readiness notification;
                             // changing O_NONBLOCK would also affect inherited stdin.
-                            // SAFETY: tty_fd owns or borrows this valid descriptor for
-                            // at least as long as this temporary borrow.
-                            let fd =
-                                unsafe { rustix::fd::BorrowedFd::borrow_raw(self.tty_fd.raw_fd()) };
-                            if rustix::io::ioctl_fionread(fd)? == 0 {
+                            if self.tty_available()? == 0 {
                                 self.pending_tokens.pop_front();
                                 break;
                             }
@@ -236,6 +249,53 @@ mod tests {
         let result = source.try_read(Some(Duration::from_millis(5)));
         next_write.join().unwrap();
         assert_eq!(result.unwrap(), None);
+    }
+
+    #[test]
+    fn input_queued_when_the_terminal_leaves_canonical_mode_is_read() {
+        use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+        use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
+        use std::os::fd::{AsRawFd, BorrowedFd};
+
+        let controller = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        grantpt(&controller).unwrap();
+        unlockpt(&controller).unwrap();
+        let name = ptsname(&controller, Vec::new()).unwrap();
+        let user = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .open(name.to_str().unwrap())
+            .unwrap();
+        let user_fd = user.as_raw_fd();
+        #[cfg(feature = "libc")]
+        let fd = {
+            use std::os::fd::IntoRawFd;
+            FileDesc::new(user.into_raw_fd(), true)
+        };
+        #[cfg(not(feature = "libc"))]
+        let fd = FileDesc::Owned(user.into());
+        let mut source = UnixInternalEventSource::from_file_descriptor(fd).unwrap();
+        let mut controller = std::fs::File::from(controller);
+
+        // A partial line typed while the terminal is canonical isn't readable yet.
+        controller.write_all(b"x").unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(100))).unwrap(),
+            None
+        );
+        // SAFETY: the source owns the descriptor and outlives this borrow.
+        let user = unsafe { BorrowedFd::borrow_raw(user_fd) };
+        let mut raw = tcgetattr(user).unwrap();
+        raw.make_raw();
+        tcsetattr(user, OptionalActions::Now, &raw).unwrap();
+        assert_eq!(
+            source.try_read(Some(Duration::from_millis(500))).unwrap(),
+            Some(InternalEvent::Event(Event::Key(KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE
+            )))),
+            "input queued before raw mode must not wait for another key"
+        );
     }
 
     #[test]
